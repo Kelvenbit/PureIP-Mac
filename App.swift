@@ -192,33 +192,26 @@ struct Dashboard: View {
       side)
   }
   func choose(_ name: String, _ pick: @escaping (String) -> Void) -> some View {
-    HStack {
-      Image(
-        systemName: name == "DIRECT"
-          ? "arrow.turn.down.right" : "point.3.connected.trianglepath.dotted")
-      Text(verbatim: name.isEmpty ? "选线路" : name == "DIRECT" ? "本地网卡直出" : name).lineLimit(1)
-        .truncationMode(.middle)
-      Spacer(minLength: 2)
-      Image(systemName: "chevron.down").font(.caption2)
-    }.foregroundStyle(accent).padding(.horizontal, 10).frame(height: 30).background(
-      chip, in: RoundedRectangle(cornerRadius: 8)
-    ).overlay {
-      Menu {
-        ForEach(["策略组", "固定节点", "直连"], id: \.self) { kind in
-          Section(kind) {
-            ForEach(
-              snapshot.targets.filter {
-                ($0 == "DIRECT" ? "直连" : snapshot.groups[$0] == nil ? "固定节点" : "策略组") == kind
-              }, id: \.self
-            ) { n in Button(n) { pick(n) } }
-          }
-        }
-      } label: {
-        Text(" ")
-      }.accessibilityLabel(name.isEmpty ? "选线路" : name).menuStyle(.borderlessButton).menuIndicator(
-        .hidden
-      ).frame(maxWidth: .infinity, maxHeight: .infinity).opacity(0.05)
-    }
+    Button {
+      let menu = RouteMenu.make(name, snapshot: snapshot, pick: pick)
+      let event = NSApp.currentEvent
+      let point =
+        event.flatMap { $0.window?.convertPoint(toScreen: $0.locationInWindow) }
+        ?? NSEvent.mouseLocation
+      menu.popUp(positioning: nil, at: point, in: nil)
+    } label: {
+      HStack {
+        Image(
+          systemName: name == "DIRECT"
+            ? "arrow.turn.down.right" : "point.3.connected.trianglepath.dotted")
+        Text(verbatim: name.isEmpty ? "选线路" : name == "DIRECT" ? "本地网卡直出" : name).lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 2)
+        Image(systemName: "chevron.down").font(.caption2)
+      }.foregroundStyle(accent).padding(.horizontal, 10).frame(height: 30).background(
+        chip, in: RoundedRectangle(cornerRadius: 8)
+      ).contentShape(Rectangle())
+    }.buttonStyle(.plain).accessibilityLabel(name.isEmpty ? "选线路" : name)
   }
   var banner: some View {
     HStack(spacing: 13) {
@@ -568,7 +561,7 @@ struct Dashboard: View {
           }.buttonStyle(.plain)
         }
       }
-      Text("PureIP Mac   ·   0.2.0      /      Mihomo  " + snapshot.version).foregroundStyle(muted)
+      Text("PureIP Mac   ·   0.2.1      /      Mihomo  " + snapshot.version).foregroundStyle(muted)
       Text("切换主题和编辑草稿不会修改网络。写入前会检查全局脚本，遇到自定义内容将停止。清空草稿后应用可恢复默认模板。").fixedSize(
         horizontal: false, vertical: true)
     }
@@ -668,5 +661,38 @@ extension View {
   func card(_ color: Color, _ stroke: Color) -> some View {
     background(color, in: RoundedRectangle(cornerRadius: 13)).overlay(
       RoundedRectangle(cornerRadius: 13).strokeBorder(stroke, lineWidth: 1).allowsHitTesting(false))
+  }
+}
+
+@MainActor
+final class RouteMenu: NSMenu {
+  private var onSelect: ((String) -> Void)?
+  @objc private func selectRoute(_ item: NSMenuItem) {
+    onSelect?(item.title)
+  }
+  static func make(_ current: String, snapshot: Snapshot, pick: @escaping (String) -> Void)
+    -> RouteMenu
+  {
+    let menu = RouteMenu(title: "选择线路")
+    menu.onSelect = pick
+    menu.minimumWidth = 185
+    for kind in ["策略组", "固定节点", "直连"] {
+      let names = snapshot.targets.filter {
+        ($0 == "DIRECT" ? "直连" : snapshot.groups[$0] == nil ? "固定节点" : "策略组") == kind
+      }
+      guard !names.isEmpty else { continue }
+      if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+      menu.addItem(withTitle: kind, action: nil, keyEquivalent: "").isEnabled = false
+      for name in names {
+        let item = menu.addItem(
+          withTitle: name, action: #selector(selectRoute(_:)), keyEquivalent: "")
+        item.target = menu
+        item.state = name == current ? .on : .off
+      }
+    }
+    if menu.numberOfItems == 0 {
+      menu.addItem(withTitle: "暂无线路，请刷新 Clash", action: nil, keyEquivalent: "").isEnabled = false
+    }
+    return menu
   }
 }
