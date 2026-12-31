@@ -24,6 +24,18 @@ struct Tests {
         "PROCESS-PATH-REGEX,^/Applications/Test\\+\\.app/.*,Alpha", "PROCESS-PATH,/bin/test,DIRECT",
         "MATCH,DIRECT",
       ])
+    let advanced = try Rules.render(
+      ["/bin/app": "Alpha", "/bin/sites": "Alpha", "/bin/hidden": "Missing"],
+      modes: ["/bin/app": "smart", "/bin/hidden": "smart", "/bin/sites": "Example.org, abc.com"])
+    js.evaluateScript(advanced)
+    let custom = js.evaluateScript("main({proxies:[{name:'Alpha'}]}).rules")!.toArray() as! [String]
+    precondition(
+      custom == [
+        "AND,((PROCESS-PATH,/bin/app),(GEOIP,CN)),DIRECT", "PROCESS-PATH,/bin/app,Alpha",
+        "AND,((PROCESS-PATH,/bin/sites),(DOMAIN-SUFFIX,example.org)),Alpha",
+        "AND,((PROCESS-PATH,/bin/sites),(DOMAIN-SUFFIX,abc.com)),Alpha",
+      ])
+    precondition(!Rules.validDomain("bad.com),DIRECT") && !Rules.validDomain("https://example.org"))
     try Rules.install([:], at: file)
     let restored = try String(contentsOf: file, encoding: .utf8)
     precondition(restored == Rules.original)

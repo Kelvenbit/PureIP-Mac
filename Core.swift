@@ -28,7 +28,7 @@ enum Bridge {
     else { throw Failure(online ? "检测服务不可用，请检查网络与代理端口" : "无法连接内核，请启动 Clash Verge Rev 并检查本地控制接口") }
     return json
   }
-  static func quality() throws -> String {
+  static func quality() throws -> Quality {
     guard let port = try get("configs")["mixed-port"] as? Int, (1...65535).contains(port) else {
       throw Failure("请开启混合代理端口")
     }
@@ -40,17 +40,28 @@ enum Bridge {
     let location = j["location"] as? Object ?? [:]
     let flags = (j["flags"] as? [String: Bool] ?? [:]).filter { $0.value }.keys.sorted()
     let count = (j["blacklist"] as? Object)?["listed"] as? Int
-    let score = (j["score"] as? Int).map { "纯净度 \($0) / 100" } ?? "暂无评分"
-    return [
-      ip, location["country"] as? String, location["city"] as? String, j["type"] as? String, score,
-      count.map { "黑名单命中 \($0)" }, flags.joined(separator: ", "),
-    ].compactMap { $0 }.joined(separator: "   ")
+    return Quality(
+      ip: ip, value: j["score"] as? Int,
+      items: [
+        [location["country"] as? String, location["city"] as? String].compactMap { $0 }.joined(
+          separator: " · "),
+        j["type"] as? String ?? "未知", (j["network"] as? Object)?["as_name"] as? String ?? "未知",
+        flags.isEmpty ? "未返回标记" : flags.joined(separator: ", "),
+        count.map { "命中 " + String($0) } ?? "未知",
+        (j["factors"] as? [Object] ?? []).compactMap { $0["label"] as? String }.joined(
+          separator: " · "),
+      ])
   }
 }
-
+struct Quality {
+  let ip: String
+  let value: Int?
+  let items: [String]
+}
 struct Snapshot {
   var version = "", mode = "", tun = false, targets = [String](), flows = [String](),
-    active = [String: Int]()
+    active = [String: Int](), groups = [String: String](), kinds = [String: String](),
+    delays = [String: Int](), port = 0
   static func read() throws -> Snapshot {
     var s = Snapshot()
     s.version = try Bridge.get("version")["version"] as? String ?? "未知"
@@ -62,6 +73,13 @@ struct Snapshot {
       !["GLOBAL", "REJECT", "PASS", "REJECT-DROP", "COMPATIBLE"].contains($0.key)
         && Rules.valid($0.key)
     }.keys.sorted()
+    s.port = c["mixed-port"] as? Int ?? 0
+    for name in s.targets {
+      let row = proxies[name] ?? [:]
+      s.groups[name] = row["now"] as? String
+      s.kinds[name] = row["type"] as? String
+      s.delays[name] = (row["history"] as? [Object])?.last?["delay"] as? Int
+    }
     for rule in try Bridge.get("rules")["rules"] as? [Object] ?? [] {
       if let payload = rule["payload"] as? String, let target = rule["proxy"] as? String {
         s.active[payload + "," + target] = (rule["extra"] as? Object)?["hitCount"] as? Int ?? 0
@@ -102,22 +120,47 @@ enum Rules {
     }
     return "PROCESS-PATH," + path + "," + target
   }
-  static func lines(_ map: [String: String]) -> [String] {
-    map.keys.sorted().map { line($0, map[$0]!) }
+  static func domains(_ value: String) -> [String] {
+    value.lowercased().split { $0.isWhitespace || $0 == "," || $0 == "，" }.map(String.init)
   }
-  static func render(_ map: [String: String], proxy: String = "") throws -> String {
+  static func validDomain(_ value: String) -> Bool {
+    value.count <= 253
+      && value.range(
+        of: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+        options: .regularExpression) != nil
+  }
+  static func batch(_ path: String, _ target: String, _ mode: String) -> [String] {
+    let base = line(path, target)
+    let head = "AND,((" + String(base.dropLast(target.count + 1)) + "),("
+    if mode == "smart" { return [head + "GEOIP,CN)),DIRECT", base] }
+    if mode.isEmpty { return [base] }
+    return domains(mode).map { head + "DOMAIN-SUFFIX," + $0 + "))," + target }
+  }
+  static func lines(_ map: [String: String], modes: [String: String] = [:]) -> [String] {
+    map.keys.sorted().flatMap { batch($0, map[$0]!, modes[$0] ?? "") }
+  }
+  static func render(_ map: [String: String], proxy: String = "", modes: [String: String] = [:])
+    throws -> String
+  {
     if map.isEmpty && proxy.isEmpty { return original }
     let target = String(decoding: try JSONEncoder().encode(proxy), as: UTF8.self)
     guard map.allSatisfy({ valid($0.key) && valid($0.value) && $0.key.hasPrefix("/") }) else {
       throw Failure("路径和节点名不能包含逗号或控制字符")
     }
-    let data = try JSONEncoder().encode(lines(map))
+    for path in map.keys {
+      guard let m = modes[path], !m.isEmpty else { continue }
+      guard !path.contains("("), !path.contains(")"),
+        m == "smart" || (!domains(m).isEmpty && domains(m).allSatisfy(validDomain))
+      else { throw Failure("请检查域名格式，组合规则路径不能含圆括号") }
+    }
+    let data = try JSONEncoder().encode(
+      map.keys.sorted().map { batch($0, map[$0]!, modes[$0] ?? "") })
     let json = String(decoding: data, as: UTF8.self)
     return """
       // PureIP Mac • managed
       function main(config, profileName) {
         const names = ["DIRECT"].concat((config.proxies || []).concat(config["proxy-groups"] || []).map(p => p.name));
-        const rules = \(json).filter(r => names.indexOf(r.split(",")[2]) >= 0);
+        const rules = \(json).filter(b => names.indexOf(b[b.length-1].split(",").pop()) >= 0).reduce((a,b) => a.concat(b), []);
         if (rules.length) config.rules = rules.concat(config.rules || []);
         const target = \(target);
         const listeners = config.listeners || [];
@@ -129,8 +172,10 @@ enum Rules {
 
       """
   }
-  static func install(_ map: [String: String], proxy: String = "", at url: URL = file) throws {
-    let next = try render(map, proxy: proxy)
+  static func install(
+    _ map: [String: String], proxy: String = "", modes: [String: String] = [:], at url: URL = file
+  ) throws {
+    let next = try render(map, proxy: proxy, modes: modes)
     let current = try String(contentsOf: url, encoding: .utf8)
     let fm = FileManager.default
     let saved = url.deletingLastPathComponent().appendingPathComponent(".pureip-last")
